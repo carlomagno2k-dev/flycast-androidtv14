@@ -33,11 +33,16 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
       - name: Instalar herramientas
         run: |
           sudo apt-get update
           sudo apt-get install -y ccache libcurl4-openssl-dev
+          sdkmanager --version
           sdkmanager 'platforms;android-36.1' 'ndk;29.0.14206865' 'cmake;3.22.1'
+          sdkmanager --list_installed
       - name: Compilar APK debug
         working-directory: flycast-source/shell/android-studio
         run: |
