@@ -1,0 +1,735 @@
+diff --git a/ANDROID-TV-14.md b/ANDROID-TV-14.md
+new file mode 100644
+index 0000000..f3ff041
+--- /dev/null
++++ b/ANDROID-TV-14.md
+@@ -0,0 +1,48 @@
++# Flycast: almacenamiento externo para Android TV 14 (API 34)
++
++Base: commit fa00daa9a954e9c78ed0213d77c8296b8ce76c76, del ZIP adjunto.
++
++## Cambios
++- Selector SAF original conservado; nuevo explorador interno de carpetas en Android TV API 30+. También se ofrece si falta el selector SAF para carpetas de lectura.
++- Detección de volúmenes montados mediante StorageManager y StorageVolume, con respaldo /storage, actualización manual, navegación de subcarpetas con control remoto y selección de carpeta actual. Rutas directas o URI SAF se pasan al escáner existente, sin copiar ROMs.
++- Acceso a todos los archivos (MANAGE_EXTERNAL_STORAGE) opcional, solicitado solo al seleccionar exploración directa; SAF conserva permisos persistentes efectivamente otorgados. Corrección de callbacks, cancelación y rutas SAF. Mensajes nuevos en inglés/español.
++- Se conserva minSdk 21, targetSdk 36 y compileSdk 36.1. Android TV 14 es API 34; no es necesario reducir targetSdk. Launcher Leanback, banner y soporte sin pantalla táctil ya existían. No se modifican los núcleos de emulación ni formatos de ROMs.
++
++## Compilar
++El ZIP original carece de submódulos. Para recuperar las revisiones exactas, clonar el repositorio y aplicar el parche adjunto. Requiere conexión a internet, Git, JDK 17, Android Studio, SDK 36.1, NDK 29.0.14206865, CMake 3.22.1, Platform-Tools. El wrapper usa Gradle 9.4.1.
++
++```sh
++git clone https://github.com/flyinghead/flycast.git flycast-tv
++cd flycast-tv
++git checkout fa00daa9a954e9c78ed0213d77c8296b8ce76c76
++git submodule update --init --recursive
++git apply /ruta/al/flycast-androidtv14.patch
++cd shell/android-studio
++```
++
++Abrir shell/android-studio en Android Studio, sincronizar Gradle y compilar variante debug. O ejecutar en Windows PowerShell `./gradlew.bat :flycast:assembleDebug`; en Linux/macOS `./gradlew :flycast:assembleDebug`.
++
++APK esperado: shell/android-studio/flycast/build/outputs/apk/debug/flycast-debug.apk. No se incluye APK precompilado. Si el Flycast instalado usa otra firma, no se podrá actualizar encima; respaldar BIOS, VMU, partidas y ajustes antes de desinstalarlo. Para distribución formal, firmar con clave propia y revisar política de Google Play sobre MANAGE_EXTERNAL_STORAGE.
++
++## Usar en el televisor
++1. Conectar unidad USB, HDD, SSD o SD y comprobar que Android la monta.
++2. Flycast > Settings > General > Content Location > Add (el nombre puede variar por idioma).
++3. Elegir selector SAF y conceder acceso a una subcarpeta ROMS; o elegir Explorar USB / discos externos.
++4. Para exploración directa, habilitar acceso a todos los archivos en ajustes. Volver, seleccionar unidad, carpeta y Usar esta carpeta. Repetir para otras carpetas; salir de ajustes normalmente para guardar. Actualizar lista de unidades al conectar un disco nuevo. Reescanear contenido tras reconectar. Un disco reformateado puede cambiar de UUID.
++5. Si el firmware no proporciona pantalla de permiso, se puede conceder mediante ADB, opcionalmente, en un dispositivo propio con depuración autorizada:
++
++```sh
++adb shell appops set --uid com.flycast.emulator MANAGE_EXTERNAL_STORAGE allow
++adb shell appops get com.flycast.emulator MANAGE_EXTERNAL_STORAGE
++```
++
++Revocar: `adb shell appops set --uid com.flycast.emulator MANAGE_EXTERNAL_STORAGE default`. Desactivar depuración al terminar. No requiere root en Android estándar; algunos fabricantes pueden restringirlo. SAF no necesita el permiso amplio. No permite acceder a carpetas privadas de otras apps ni montar sistemas de archivos no admitidos por el firmware. El nuevo explorador es para carpetas de lectura; importar/exportar home y elegir archivos individuales siguen usando SAF.
++
++## Verificación
++Ejecutada: prueba Java de 8 comprobaciones (límite de raíz, subcarpetas, archivos, carpeta vacía/retirada, orden y exclusión de ocultos/enlaces); XML y referencias de recursos válidos. Repetir con JDK 17+: `bash tests/androidtv/run-smoke-test.sh`.
++
++No ejecutada: compilación Android completa ni prueba en Android TV 14. El intento de Gradle falló con UnknownHostException al descargar Gradle 9.4.1. Faltan SDK/NDK y submódulos. Compatibilidad propuesta, no certificada.
++
++Prueba de aceptación pendiente: iniciar API 34 con control remoto; SAF y persistencia después de reinicio; exploración directa con permiso concedido/denegado; USB conectado después de iniciar; dos carpetas en distintas unidades; CHD/ZIP/GDI/CUE con pistas relacionadas; desconexión/reconexión; cancelación; BIOS y guardados; regresión en Android anterior.
++
++Referencias: https://developer.android.com/training/data-storage/shared/documents-files ; https://developer.android.com/training/data-storage/manage-all-files ; https://developer.android.com/reference/android/os/storage/StorageVolume
+diff --git a/shell/android-studio/flycast/build.gradle.kts b/shell/android-studio/flycast/build.gradle.kts
+index 0f4afba..aa79025 100644
+--- a/shell/android-studio/flycast/build.gradle.kts
++++ b/shell/android-studio/flycast/build.gradle.kts
+@@ -3,6 +3,8 @@ plugins {
+ }
+ 
+ fun gitVersionName(): String {
++    if (!rootProject.projectDir.resolve("../../.git").exists())
++        return "fa00daa-androidtv14"
+     return providers.exec {
+         commandLine("git", "describe", "--tags", "--always")
+     }.standardOutput.asText.get().trim()
+diff --git a/shell/android-studio/flycast/src/main/AndroidManifest.xml b/shell/android-studio/flycast/src/main/AndroidManifest.xml
+index 0282a2d..4ed9537 100644
+--- a/shell/android-studio/flycast/src/main/AndroidManifest.xml
++++ b/shell/android-studio/flycast/src/main/AndroidManifest.xml
+@@ -10,8 +10,10 @@
+         android:xlargeScreens="true" />
+ 
+     <uses-permission android:name="android.permission.VIBRATE" />
+-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
++    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
++    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
++    <!-- Optional, user-authorized direct ROM browsing on Android TV (sideload builds). -->
++    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+diff --git a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/AndroidStorage.java b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/AndroidStorage.java
+index abb46c1..644d908 100644
+--- a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/AndroidStorage.java
++++ b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/AndroidStorage.java
+@@ -25,6 +25,8 @@ import android.content.ContentResolver;
+ import android.content.ContentUris;
+ import android.content.DialogInterface;
+ import android.content.Intent;
++import android.content.res.Configuration;
++import android.provider.Settings;
+ import android.database.Cursor;
+ import android.media.MediaScannerConnection;
+ import android.net.Uri;
+@@ -50,11 +52,13 @@ public class AndroidStorage {
+     public static final int ADD_STORAGE_ACTIVITY_REQUEST = 15012010;
+     public static final int EXPORT_HOME_ACTIVITY_REQUEST = 15012011;
+     public static final int IMPORT_HOME_ACTIVITY_REQUEST = 15012012;
++    public static final int ALL_FILES_ACTIVITY_REQUEST = 15012013;
+ 
+     private Activity activity;
+ 
+     private List<String> storageDirectories;
+     private int storageIntentPerms;
++    private String pendingFolderDescription;
+ 
+     public AndroidStorage(Activity activity) {
+         this.activity = activity;
+@@ -78,7 +82,11 @@ public class AndroidStorage {
+         }
+         else {
+             try {
+-                activity.getContentResolver().takePersistableUriPermission(uri, storageIntentPerms);
++                int granted = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION
++                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
++                if ((granted & storageIntentPerms) != storageIntentPerms)
++                    throw new SecurityException("Required URI access was not granted");
++                activity.getContentResolver().takePersistableUriPermission(uri, granted & storageIntentPerms);
+             } catch (SecurityException e) {
+                 Log.w("Flycast", "takePersistableUriPermission failed", e);
+                 AlertDialog.Builder dlgAlert  = new AlertDialog.Builder(activity);
+@@ -102,6 +110,8 @@ public class AndroidStorage {
+ 
+     public int openFile(String uri, String mode) throws FileNotFoundException {
+         ParcelFileDescriptor pfd = activity.getContentResolver().openFileDescriptor(Uri.parse(uri), mode);
++        if (pfd == null)
++            throw new FileNotFoundException(uri);
+         return pfd.detachFd();
+     }
+ 
+@@ -147,6 +157,8 @@ public class AndroidStorage {
+                     DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                     DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                     DocumentsContract.Document.COLUMN_MIME_TYPE }, null, null, null);
++            if (c == null)
++                throw new IOException("Document provider returned no cursor: " + uri);
+             while (c.moveToNext())
+             {
+                 final String childId = c.getString(0);
+@@ -176,9 +188,29 @@ public class AndroidStorage {
+     public String getParentUri(String uriString) throws FileNotFoundException {
+         if (uriString.isEmpty())
+             return "";
++        Uri input = Uri.parse(uriString);
++        if (Build.VERSION.SDK_INT >= 24 && DocumentsContract.isTreeUri(input)
++                && isExternalStorageDocument(input)) {
++            if (!DocumentsContract.isDocumentUri(activity, input))
++                return "";
++            String root = DocumentsContract.getTreeDocumentId(input);
++            String id = DocumentsContract.getDocumentId(input);
++            if (id.equals(root))
++                return "";
++            int slash = id.lastIndexOf('/');
++            int colon = id.indexOf(':');
++            String parent = slash > colon ? id.substring(0, slash)
++                    : (colon >= 0 ? id.substring(0, colon + 1) : "");
++            if (parent.equals(root))
++                return DocumentsContract.buildDocumentUriUsingTree(input, root).toString();
++            String prefix = root.endsWith(":") ? root : root + "/";
++            if (parent.startsWith(prefix))
++                return DocumentsContract.buildDocumentUriUsingTree(input, parent).toString();
++            return "";
++        }
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+             try {
+-                Uri uri = Uri.parse(uriString);
++                Uri uri = input;
+                 DocumentsContract.Path path = DocumentsContract.findDocumentPath(activity.getContentResolver(), uri);
+                 List<String> comps = path.getPath();
+                 if (comps.size() > 1)
+@@ -205,7 +237,8 @@ public class AndroidStorage {
+             docId = DocumentsContract.getDocumentId(refUri);
+         else
+             docId = DocumentsContract.getTreeDocumentId(refUri);
+-        return DocumentsContract.buildDocumentUriUsingTree(refUri, docId + "/" + relative).toString();
++        String separator = isExternalStorageDocument(refUri) && docId.endsWith(":") ? "" : "/";
++        return DocumentsContract.buildDocumentUriUsingTree(refUri, docId + separator + relative).toString();
+     }
+ 
+     public FileInfo getFileInfo(String uriString) throws FileNotFoundException
+@@ -268,44 +301,117 @@ public class AndroidStorage {
+ 
+     public boolean addStorage(boolean isDirectory, boolean writeAccess, String description, String mimeType)
+     {
++        // JNI calls this from the renderer; Android dialogs and activities belong on the UI thread.
++        activity.runOnUiThread(() -> {
++            boolean directSupported = isDirectory && !writeAccess && Build.VERSION.SDK_INT >= 30;
++            boolean television = (activity.getResources().getConfiguration().uiMode
++                    & Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
++                    || activity.getPackageManager().hasSystemFeature("android.software.leanback");
++            if (directSupported && television) {
++                new AlertDialog.Builder(activity)
++                        .setTitle(description)
++                        .setItems(new CharSequence[] {getResString(R.string.rom_browse_system),
++                                getResString(R.string.rom_browse_direct)}, (dialog, which) -> {
++                            if (which == 0)
++                                launchSaf(isDirectory, writeAccess, description, mimeType);
++                            else
++                                requestDirectFolder(description);
++                        })
++                        .setNegativeButton(android.R.string.cancel, (dialog, which) -> addStorageCallback(null))
++                        .setOnCancelListener(dialog -> addStorageCallback(null))
++                        .show();
++            } else {
++                launchSaf(isDirectory, writeAccess, description, mimeType);
++            }
++        });
++        return true;
++    }
++
++    private void launchSaf(boolean isDirectory, boolean writeAccess, String description, String mimeType) {
+         Intent intent = new Intent(isDirectory ? Intent.ACTION_OPEN_DOCUMENT_TREE : Intent.ACTION_OPEN_DOCUMENT);
+         if (!isDirectory) {
+             intent.addCategory(Intent.CATEGORY_OPENABLE);
+-            if (!mimeType.isEmpty())
+-                intent.setType(mimeType);
+-            else
+-                intent.setType("application/*");
++            intent.setType(mimeType.isEmpty() ? "application/*" : mimeType);
+         }
+-        intent = Intent.createChooser(intent, description);
+         storageIntentPerms = Intent.FLAG_GRANT_READ_URI_PERMISSION | (writeAccess ? Intent.FLAG_GRANT_WRITE_URI_PERMISSION : 0);
++        // Set flags on the actual document intent, not on a chooser which can exist without a picker.
+         intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | storageIntentPerms);
++        if (isDirectory)
++            intent.addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+         try {
+             activity.startActivityForResult(intent, ADD_STORAGE_ACTIVITY_REQUEST);
+-        } catch (ActivityNotFoundException aex) {
+-            Log.w("flycast", "Unable to start file/folder picker", aex);
+-            activity.runOnUiThread(new Runnable() {
+-                public void run() {
+-                    String message;
+-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+-                        // Android 10+ requires SAF
+-                        message = getResString(R.string.no_file_manager_android10);
+-                    else
+-                        message = getResString(R.string.no_file_manager_android9);
+-                    new AlertDialog.Builder(activity)
+-                            .setTitle(R.string.file_manager_not_found)
+-                            .setMessage(message)
+-                            .setPositiveButton(R.string.OK, new DialogInterface.OnClickListener() {
+-                                @Override
+-                                public void onClick(DialogInterface dialog, int id) {
+-                                    addStorageCallback(null);
+-                                }
+-                            })
+-                            .show();
+-                }
+-            });
++        } catch (ActivityNotFoundException | SecurityException e) {
++            Log.w("Flycast", "Unable to start file/folder picker", e);
++            if (isDirectory && !writeAccess && Build.VERSION.SDK_INT >= 30) {
++                requestDirectFolder(description);
++            } else {
++                new AlertDialog.Builder(activity)
++                        .setTitle(R.string.file_manager_not_found)
++                        .setMessage(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
++                                ? R.string.no_file_manager_android10 : R.string.no_file_manager_android9)
++                        .setPositiveButton(R.string.OK, (dialog, which) -> addStorageCallback(null))
++                        .setOnCancelListener(dialog -> addStorageCallback(null))
++                        .show();
++            }
+         }
++    }
+ 
+-        return true;
++    private void requestDirectFolder(String description) {
++        if (Build.VERSION.SDK_INT < 30) {
++            addStorageCallback(null);
++            return;
++        }
++        if (Environment.isExternalStorageManager()) {
++            showDirectFolder(description);
++            return;
++        }
++        new AlertDialog.Builder(activity)
++                .setTitle(R.string.rom_access_title)
++                .setMessage(R.string.rom_access_explanation)
++                .setPositiveButton(R.string.rom_open_settings, (dialog, which) -> {
++                    pendingFolderDescription = description;
++                    Intent appSettings = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
++                            Uri.parse("package:" + activity.getPackageName()));
++                    try {
++                        activity.startActivityForResult(appSettings, ALL_FILES_ACTIVITY_REQUEST);
++                    } catch (ActivityNotFoundException | SecurityException e) {
++                        try {
++                            activity.startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
++                                    ALL_FILES_ACTIVITY_REQUEST);
++                        } catch (ActivityNotFoundException | SecurityException e2) {
++                            pendingFolderDescription = null;
++                            showDirectAccessUnavailable();
++                        }
++                    }
++                })
++                .setNegativeButton(android.R.string.cancel, (dialog, which) -> addStorageCallback(null))
++                .setOnCancelListener(dialog -> addStorageCallback(null))
++                .show();
++    }
++
++    public void onAllFilesAccessResult() {
++        String description = pendingFolderDescription;
++        pendingFolderDescription = null;
++        if (description == null)
++            return;
++        // Settings returns RESULT_CANCELED even when the user enabled the special access.
++        if (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager())
++            showDirectFolder(description);
++        else
++            showDirectAccessUnavailable();
++    }
++
++    private void showDirectAccessUnavailable() {
++        new AlertDialog.Builder(activity)
++                .setTitle(R.string.storage_error)
++                .setMessage(R.string.rom_access_unavailable)
++                .setPositiveButton(R.string.OK, (dialog, which) -> addStorageCallback(null))
++                .setOnCancelListener(dialog -> addStorageCallback(null))
++                .show();
++    }
++
++    private void showDirectFolder(String description) {
++        new RomFolderPicker(activity, description, this::addStorageCallback).show();
+     }
+ 
+     private String getRealPath(final Uri uri) {
+diff --git a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/BaseGLActivity.java b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/BaseGLActivity.java
+index 42c6719..ababa9f 100644
+--- a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/BaseGLActivity.java
++++ b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/BaseGLActivity.java
+@@ -464,7 +464,10 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
+         switch (requestCode)
+         {
+             case AndroidStorage.ADD_STORAGE_ACTIVITY_REQUEST:
+-                storage.onAddStorageResult(data);
++                storage.onAddStorageResult(resultCode == RESULT_OK ? data : null);
++                break;
++            case AndroidStorage.ALL_FILES_ACTIVITY_REQUEST:
++                storage.onAllFilesAccessResult();
+                 break;
+             case AndroidStorage.IMPORT_HOME_ACTIVITY_REQUEST:
+                 storage.onImportHomeResult(data);
+diff --git a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/RomFolderPaths.java b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/RomFolderPaths.java
+new file mode 100644
+index 0000000..6368f5d
+--- /dev/null
++++ b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/RomFolderPaths.java
+@@ -0,0 +1,40 @@
++/* This file is part of Flycast, licensed under GPL-2.0-or-later. */
++package com.flycast.emulator;
++
++import java.io.File;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++
++/** Filesystem-only logic shared with host-side tests. */
++final class RomFolderPaths {
++    private RomFolderPaths() { }
++
++    static boolean inside(File root, File candidate) throws IOException {
++        String base = root.getCanonicalPath();
++        String path = candidate.getCanonicalPath();
++        return path.equals(base) || path.startsWith(base.endsWith(File.separator) ? base : base + File.separator);
++    }
++
++    /** null means inaccessible; an empty list means a readable folder with no subdirectories. */
++    static List<File> childDirectories(File root, File dir) throws IOException {
++        if (dir == null || !inside(root, dir) || !dir.isDirectory() || !dir.canRead())
++            return null;
++        File[] files = dir.listFiles();
++        if (files == null)
++            return null;
++        List<File> result = new ArrayList<>();
++        for (File file : files) {
++            if (file.isDirectory() && !file.isHidden() && inside(root, file)) {
++                File canonical = file.getCanonicalFile();
++                // Avoid symbolic links, cycles and misleading parent navigation.
++                if (canonical.equals(file.getAbsoluteFile()))
++                    result.add(canonical);
++            }
++        }
++        result.sort(Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER)
++                .thenComparing(File::getName));
++        return result;
++    }
++}
+diff --git a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/RomFolderPicker.java b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/RomFolderPicker.java
+new file mode 100644
+index 0000000..280c470
+--- /dev/null
++++ b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/RomFolderPicker.java
+@@ -0,0 +1,150 @@
++/*
++ * This file is part of Flycast, licensed under GPL-2.0-or-later.
++ */
++package com.flycast.emulator;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.os.Environment;
++import android.os.storage.StorageManager;
++import android.os.storage.StorageVolume;
++import android.util.Log;
++import android.widget.Toast;
++
++import java.io.File;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/** Directory-only, D-pad navigable picker for shared storage on API 30+. */
++final class RomFolderPicker {
++    interface Result { void selected(String path); }
++
++    private final Activity activity;
++    private final String title;
++    private final Result result;
++    private boolean completed;
++
++    RomFolderPicker(Activity activity, String title, Result result) {
++        this.activity = activity;
++        this.title = title;
++        this.result = result;
++    }
++
++    void show() { showVolumes(); }
++
++    private void finish(String path) {
++        if (!completed) {
++            completed = true;
++            result.selected(path);
++        }
++    }
++
++    private void addVolume(Map<File, String> volumes, File dir, String name) {
++        if (dir == null || !dir.isDirectory())
++            return;
++        try {
++            volumes.putIfAbsent(dir.getCanonicalFile(), name);
++        } catch (IOException | SecurityException e) {
++            Log.w("Flycast", "Cannot resolve volume " + dir, e);
++        }
++    }
++
++    private void showVolumes() {
++        if (!Environment.isExternalStorageManager()) {
++            finish(null);
++            return;
++        }
++        // Enumerate again every time: removable media can be connected after Flycast starts.
++        Map<File, String> volumes = new LinkedHashMap<>();
++        addVolume(volumes, Environment.getExternalStorageDirectory(),
++                activity.getString(R.string.rom_internal_storage));
++        StorageManager manager = activity.getSystemService(StorageManager.class);
++        if (manager != null) {
++            for (StorageVolume volume : manager.getStorageVolumes()) {
++                String state = volume.getState();
++                if (Environment.MEDIA_MOUNTED.equals(state) || Environment.MEDIA_MOUNTED_READ_ONLY.equals(state))
++                    addVolume(volumes, volume.getDirectory(), volume.getDescription(activity));
++            }
++        }
++        // Some TV firmware omits USB disks from StorageManager. Only consider public /storage roots.
++        File[] entries = new File("/storage").listFiles();
++        if (entries != null) {
++            for (File entry : entries) {
++                String name = entry.getName();
++                if (!name.equals("emulated") && !name.equals("self"))
++                    addVolume(volumes, entry, name);
++            }
++        }
++        List<File> roots = new ArrayList<>(volumes.keySet());
++        List<String> labels = new ArrayList<>();
++        for (File root : roots)
++            labels.add(volumes.get(root) + "\n" + root.getPath());
++        AlertDialog.Builder builder = new AlertDialog.Builder(activity)
++                .setTitle(R.string.rom_select_volume)
++                .setNegativeButton(android.R.string.cancel, (d, w) -> finish(null))
++                .setNeutralButton(R.string.rom_refresh, (d, w) -> showVolumes())
++                .setOnCancelListener(d -> finish(null));
++        if (roots.isEmpty())
++            builder.setMessage(R.string.rom_no_volumes);
++        else
++            builder.setItems(labels.toArray(new String[0]), (d, w) -> showFolder(roots.get(w), roots.get(w)));
++        builder.show();
++    }
++
++    private void showFolder(File root, File dir) {
++        List<File> folders = null;
++        try {
++            if (Environment.isExternalStorageManager())
++                folders = RomFolderPaths.childDirectories(root, dir);
++        } catch (IOException | SecurityException e) {
++            Log.w("Flycast", "Cannot list directory " + dir, e);
++        }
++        if (folders == null) {
++            Toast.makeText(activity, R.string.rom_unreadable, Toast.LENGTH_LONG).show();
++            showVolumes();
++            return;
++        }
++        final List<File> children = folders;
++        List<String> labels = new ArrayList<>();
++        labels.add(activity.getString(R.string.rom_parent));
++        for (File child : children)
++            labels.add(child.getName());
++        new AlertDialog.Builder(activity)
++                .setTitle(title + "\n" + dir.getPath())
++                .setItems(labels.toArray(new String[0]), (d, w) -> {
++                    if (w == 0) {
++                        if (dir.equals(root))
++                            showVolumes();
++                        else
++                            showFolder(root, dir.getParentFile());
++                    } else {
++                        showFolder(root, children.get(w - 1));
++                    }
++                })
++                .setPositiveButton(R.string.rom_use_folder, (d, w) -> {
++                    try {
++                        if (Environment.isExternalStorageManager()
++                                && RomFolderPaths.childDirectories(root, dir) != null) {
++                            finish(dir.getCanonicalPath());
++                            return;
++                        }
++                    } catch (IOException | SecurityException e) {
++                        Log.w("Flycast", "Cannot select " + dir, e);
++                    }
++                    Toast.makeText(activity, R.string.rom_unreadable, Toast.LENGTH_LONG).show();
++                    showVolumes();
++                })
++                .setNegativeButton(android.R.string.cancel, (d, w) -> finish(null))
++                .setNeutralButton(R.string.rom_volumes, (d, w) -> showVolumes())
++                .setOnCancelListener(d -> {
++                    if (dir.equals(root))
++                        showVolumes();
++                    else
++                        showFolder(root, dir.getParentFile());
++                })
++                .show();
++    }
++}
+diff --git a/shell/android-studio/flycast/src/main/jni/src/android_storage.h b/shell/android-studio/flycast/src/main/jni/src/android_storage.h
+index 3ecf16b..c047a6f 100644
+--- a/shell/android-studio/flycast/src/main/jni/src/android_storage.h
++++ b/shell/android-studio/flycast/src/main/jni/src/android_storage.h
+@@ -22,6 +22,8 @@
+ #include "oslib/i18n.h"
+ #include "jni_util.h"
+ #include <jni.h>
++#include <atomic>
++#include <unistd.h>
+ 
+ namespace hostfs
+ {
+@@ -78,8 +80,10 @@ public:
+ 
+ 		FILE *file = fdopen(fd, mode.c_str());
+ 
+-		if (file == nullptr)
++		if (file == nullptr) {
++			close(fd);
+ 			return nullptr;
++		}
+ 
+ 		return new StdFile(file);
+ 	}
+@@ -149,23 +153,31 @@ public:
+ 			return false;
+ 		jni::String jdesc(description);
+ 		jni::String jmimeType(mimeType);
+-		bool ret = jni::env()->CallBooleanMethod(jstorage, jaddStorage, isDirectory, writeAccess, (jstring)jdesc, (jstring)jmimeType);
+-		checkException();
+-		if (ret)
+-			addStorageCallback = callback;
+-		return ret;
++        // Register before Java posts UI work; a result may arrive on another thread.
++        Callback expected = nullptr;
++        if (!addStorageCallback.compare_exchange_strong(expected, callback))
++            return true; // another picker is already active
++        try {
++            bool ret = jni::env()->CallBooleanMethod(jstorage, jaddStorage, isDirectory, writeAccess, (jstring)jdesc, (jstring)jmimeType);
++            checkException();
++            if (!ret)
++                addStorageCallback = nullptr;
++            return ret;
++        } catch (...) {
++            addStorageCallback = nullptr;
++            throw;
++        }
+ 	}
+ 
+ 	void doStorageCallback(jstring path)
+ 	{
+-		if (addStorageCallback != nullptr)
+-		{
+-			try {
+-				addStorageCallback(path == nullptr, jni::String(path, false));
+-			} catch (...) {
+-			}
+-			addStorageCallback = nullptr;
+-		}
++        Callback callback = addStorageCallback.exchange(nullptr);
++        if (callback != nullptr) {
++            try {
++                callback(path == nullptr, jni::String(path, false));
++            } catch (...) {
++            }
++        }
+ 	}
+ 
+ 	void saveScreenshot(const std::string& name, const std::vector<u8>& data)
+@@ -248,7 +260,8 @@ private:
+ 	jmethodID jisWritable = nullptr;
+ 	jmethodID jgetSize = nullptr;
+ 	jmethodID jgetUpdateTime = nullptr;
+-	void (*addStorageCallback)(bool cancelled, std::string selectedPath);
++	using Callback = void (*)(bool cancelled, std::string selectedPath);
++	std::atomic<Callback> addStorageCallback{nullptr};
+ };
+ 
+ CustomStorage& customStorage()
+diff --git a/shell/android-studio/flycast/src/main/res/values-es/strings.xml b/shell/android-studio/flycast/src/main/res/values-es/strings.xml
+index b4c8c05..8b900ea 100644
+--- a/shell/android-studio/flycast/src/main/res/values-es/strings.xml
++++ b/shell/android-studio/flycast/src/main/res/values-es/strings.xml
+@@ -14,4 +14,18 @@
+     <string name="init_failed_message">Initialization failed. Please try again or reinstall.\n\nError: </string>
+     <string name="exit">Exit</string>
+     <string name="copying">Copying</string>
++    <string name="rom_browse_system">Selector de carpetas del sistema (SAF)</string>
++    <string name="rom_browse_direct">Explorar USB / discos externos</string>
++    <string name="rom_access_title">Acceso al almacenamiento externo</string>
++    <string name="rom_access_explanation">El explorador interno necesita el permiso opcional de acceso a todos los archivos para leer ROM en USB y otras unidades compartidas. Puedes usar el selector del sistema como alternativa. Flycast no solicita este permiso automáticamente.</string>
++    <string name="rom_open_settings">Abrir ajustes</string>
++    <string name="rom_access_unavailable">El acceso a todos los archivos no está habilitado o el televisor no ofrece esa pantalla de ajustes. Prueba el selector del sistema o consulta las instrucciones de esta versión para habilitar el permiso mediante ADB.</string>
++    <string name="rom_internal_storage">Almacenamiento interno compartido</string>
++    <string name="rom_select_volume">Seleccionar unidad de almacenamiento</string>
++    <string name="rom_refresh">Actualizar</string>
++    <string name="rom_no_volumes">No se encontraron unidades montadas. Conecta una unidad y actualiza.</string>
++    <string name="rom_unreadable">Carpeta no disponible o sin acceso de lectura. Revisa la unidad y los permisos.</string>
++    <string name="rom_parent">.. / Carpeta superior</string>
++    <string name="rom_use_folder">Usar esta carpeta</string>
++    <string name="rom_volumes">Unidades</string>
+ </resources>
+diff --git a/shell/android-studio/flycast/src/main/res/values/strings.xml b/shell/android-studio/flycast/src/main/res/values/strings.xml
+index c594a1b..6a7a1b6 100644
+--- a/shell/android-studio/flycast/src/main/res/values/strings.xml
++++ b/shell/android-studio/flycast/src/main/res/values/strings.xml
+@@ -14,4 +14,18 @@
+     <string name="init_failed_message">Initialization failed. Please try again or reinstall.\n\nError: </string>
+     <string name="exit">Exit</string>
+     <string name="copying">Copying</string>
++    <string name="rom_browse_system">System folder picker (SAF)</string>
++    <string name="rom_browse_direct">Browse USB / external drives</string>
++    <string name="rom_access_title">External storage access</string>
++    <string name="rom_access_explanation">The built-in browser needs the optional All files access permission to read ROM folders on USB and other shared drives. You can use the system picker instead. Flycast will not request this permission automatically.</string>
++    <string name="rom_open_settings">Open settings</string>
++    <string name="rom_access_unavailable">All files access is not enabled or the TV does not offer the settings screen. Try the system folder picker or consult the Android TV build instructions for the optional ADB grant.</string>
++    <string name="rom_internal_storage">Internal shared storage</string>
++    <string name="rom_select_volume">Select storage drive</string>
++    <string name="rom_refresh">Refresh</string>
++    <string name="rom_no_volumes">No mounted storage found. Connect a drive and refresh.</string>
++    <string name="rom_unreadable">Folder unavailable or unreadable. Check the drive and permissions.</string>
++    <string name="rom_parent">.. / Parent folder</string>
++    <string name="rom_use_folder">Use this folder</string>
++    <string name="rom_volumes">Drives</string>
+ </resources>
+\ No newline at end of file
+diff --git a/tests/androidtv/RomFolderPathsSmokeTest.java b/tests/androidtv/RomFolderPathsSmokeTest.java
+new file mode 100644
+index 0000000..cd36c82
+--- /dev/null
++++ b/tests/androidtv/RomFolderPathsSmokeTest.java
+@@ -0,0 +1,42 @@
++package com.flycast.emulator;
++
++import java.io.File;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.List;
++
++/** Runs on a desktop JDK, without an Android SDK. */
++public final class RomFolderPathsSmokeTest {
++    private static void require(boolean condition, String message) {
++        if (!condition) throw new AssertionError(message);
++    }
++    public static void main(String[] args) throws Exception {
++        Path tmp = Files.createTempDirectory("flycast-rom-test");
++        try {
++            File root = Files.createDirectory(tmp.resolve("USB")).toFile();
++            File other = Files.createDirectory(tmp.resolve("USB-other")).toFile();
++            File dreamcast = Files.createDirectory(root.toPath().resolve("Dreamcast")).toFile();
++            File arcade = Files.createDirectory(root.toPath().resolve("arcade")).toFile();
++            File hidden = Files.createDirectory(root.toPath().resolve(".hidden")).toFile();
++            File rom = Files.createFile(root.toPath().resolve("game.chd")).toFile();
++            require(RomFolderPaths.inside(root, root), "root allowed");
++            require(RomFolderPaths.inside(root, dreamcast), "child allowed");
++            require(!RomFolderPaths.inside(root, other), "sibling prefix rejected");
++            require(RomFolderPaths.childDirectories(root, other) == null, "outside root rejected");
++            require(RomFolderPaths.childDirectories(root, rom) == null, "file not a folder");
++            require(RomFolderPaths.childDirectories(root, dreamcast).isEmpty(), "empty folder allowed");
++            require(RomFolderPaths.childDirectories(root, new File(root, "missing")) == null, "removed folder rejected");
++            try {
++                Files.createSymbolicLink(root.toPath().resolve("escape"), other.toPath());
++                Files.createSymbolicLink(root.toPath().resolve("loop"), root.toPath());
++            } catch (UnsupportedOperationException | java.io.IOException | SecurityException ignored) { }
++            List<File> children = RomFolderPaths.childDirectories(root, root);
++            require(children.equals(List.of(arcade, dreamcast)), "sorted folders only, no hidden, files or symlinks: " + children);
++            System.out.println("PASS: 8 assertions, including root boundaries, sorting and empty folders");
++        } finally {
++            try (var paths = Files.walk(tmp)) {
++                for (Path p : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.deleteIfExists(p);
++            }
++        }
++    }
++}
+diff --git a/tests/androidtv/run-smoke-test.sh b/tests/androidtv/run-smoke-test.sh
+new file mode 100755
+index 0000000..c3b3bd5
+--- /dev/null
++++ b/tests/androidtv/run-smoke-test.sh
+@@ -0,0 +1,7 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "$0")/../.."
++work=$(mktemp -d)
++trap 'rm -rf "$work"' EXIT
++javac -d "$work" shell/android-studio/flycast/src/main/java/com/flycast/emulator/RomFolderPaths.java tests/androidtv/RomFolderPathsSmokeTest.java
++java -cp "$work" com.flycast.emulator.RomFolderPathsSmokeTest
